@@ -52,11 +52,57 @@ def make_merge(row, col, row_span, col_span, row_count, col_count):
     return (row, col, r1, c1)
 
 
-def extract_tables_via_hwpx(hwpx_path):
+def format_note(number, cell_text, note_text):
+    """표 아래에 적을 각주 한 줄 — '3) 전사순직: 부ㆍ모 또는 …'."""
+    label = " ".join(cell_text.split())
+    text = " ".join(note_text.split())
+    return f"{number}) {label}: {text}" if label else f"{number}) {text}"
+
+
+def drop_header_tables(tables):
+    """머리말·꼬리말 속 장식용 표를 빼고 표 번호를 다시 매긴다."""
+    kept = [tbl for tbl in tables if not tbl["in_header"]]
+    for i, tbl in enumerate(kept, start=1):
+        tbl["index"] = i
+    return kept
+
+
+# <hp:t> 안에 끼어드는 요소 중 글자 역할을 하는 것. 형광펜 표시 등은 글자가 없다.
+HWPX_INLINE_TEXT = {"lineBreak": "\n", "tab": " ", "fwSpace": " ", "nbSpace": " "}
+
+
+def read_hwpx_text(node, notes=None):
+    """문단(또는 그 일부)의 글자를 순서대로 잇는다.
+
+    각주·미주 본문은 빼서 notes에 (번호, 글자)로 담고, 머리말·꼬리말은 건너뛴다.
+    """
+    parts = []
+    for child in node:
+        tag = child.tag.rpartition("}")[2]
+        if tag == "t":
+            parts.append(child.text or "")
+            for inline in child:
+                parts.append(
+                    HWPX_INLINE_TEXT.get(inline.tag.rpartition("}")[2], ""))
+                parts.append(inline.tail or "")
+        elif tag in ("footNote", "endNote"):
+            if notes is not None:
+                notes.append((
+                    child.get("number", "주"),
+                    " ".join(read_hwpx_text(p)
+                             for p in child.findall("{*}subList/{*}p")),
+                ))
+        elif tag not in ("header", "footer"):
+            parts.append(read_hwpx_text(child, notes))
+    return "".join(parts)
+
+
+def extract_tables_via_hwpx(hwpx_path, keep_header_tables=False):
     """
     HWPX(ZIP+XML)에서 표를 직접 파싱. 한글 설치 불필요.
     셀 병합은 좌상단 셀에 값이 들어가고 나머지는 빈 칸이며,
-    병합 범위는 merges에 따로 담는다.
+    병합 범위는 merges에, 셀에 달린 각주는 notes에 따로 담는다.
+    머리말·꼬리말 속 표는 keep_header_tables일 때만 남긴다.
     """
     import re
     import zipfile
@@ -69,8 +115,9 @@ def extract_tables_via_hwpx(hwpx_path):
 
     with zipfile.ZipFile(hwpx_path) as zf:
         section_names = sorted(
-            n for n in zf.namelist()
-            if re.fullmatch(r"Contents/section\d+\.xml", n)
+            (n for n in zf.namelist()
+             if re.fullmatch(r"Contents/section\d+\.xml", n)),
+            key=lambda n: int(re.search(r"\d+", n).group()),
         )
         if not section_names:
             raise ValueError("올바른 HWPX 파일이 아닙니다.")
@@ -82,13 +129,17 @@ def extract_tables_via_hwpx(hwpx_path):
             recent = []
             for para in root.findall(f"{NS}p"):
                 para_tables = para.findall(f".//{NS}tbl")
-                if not para_tables:
-                    text = "".join(
-                        t.text or "" for t in para.iter(f"{NS}t")).strip()
+                header_tables = {
+                    tbl for tag in ("header", "footer")
+                    for box in para.iter(f"{NS}{tag}")
+                    for tbl in box.iter(f"{NS}tbl")
+                }
+                title = pick_table_title(recent[-4:])
+                if len(header_tables) == len(para_tables):
+                    # 본문 표가 없는 문단 — 다음 표의 제목 후보
+                    text = read_hwpx_text(para).strip()
                     if text:
                         recent.append(text)
-                    continue
-                title = pick_table_title(recent[-4:])
                 for tbl in para_tables:
                     row_count = int(tbl.get("rowCnt", "0"))
                     col_count = int(tbl.get("colCnt", "0"))
@@ -98,6 +149,7 @@ def extract_tables_via_hwpx(hwpx_path):
                     grid = [["" for _ in range(col_count)]
                             for _ in range(row_count)]
                     merges = []
+                    notes = []
                     for tr_idx, tr in enumerate(tbl.findall(f"{NS}tr")):
                         for tc_idx, tc in enumerate(tr.findall(f"{NS}tc")):
                             addr = tc.find(f"{NS}cellAddr")
@@ -106,14 +158,17 @@ def extract_tables_via_hwpx(hwpx_path):
                                 c = int(addr.get("colAddr", tc_idx))
                             else:
                                 r, c = tr_idx, tc_idx
+                            cell_notes = []
                             paras = [
-                                "".join(t.text or "" for t in p.iter(f"{NS}t"))
+                                read_hwpx_text(p, cell_notes)
                                 for p in tc.findall(f"{NS}subList/{NS}p")
                             ]
                             text = "\n".join(paras).strip()
                             if not (0 <= r < row_count and 0 <= c < col_count):
                                 continue
                             grid[r][c] = text
+                            notes.extend(format_note(number, text, note)
+                                         for number, note in cell_notes)
                             span = tc.find(f"{NS}cellSpan")
                             if span is not None:
                                 merge = make_merge(
@@ -133,9 +188,11 @@ def extract_tables_via_hwpx(hwpx_path):
                         "col_count": col_count,
                         "merges": merges,
                         "title": title,
+                        "notes": notes,
+                        "in_header": tbl in header_tables,
                     })
 
-    return tables
+    return tables if keep_header_tables else drop_header_tables(tables)
 
 
 def extract_tables_via_com(hwp_path):
@@ -187,12 +244,13 @@ def extract_tables_via_com(hwp_path):
             pythoncom.CoUninitialize()
 
         if saved and os.path.exists(tmp_path):
-            tables = extract_tables_via_hwpx(tmp_path)
+            # 한글은 머리말 표도 함께 세므로, 쪽 번호를 짝지은 뒤에 뺀다
+            tables = extract_tables_via_hwpx(tmp_path, keep_header_tables=True)
             # 두 방식 모두 문서 순서라 개수가 같을 때만 짝지어 믿는다
             if len(pages) == len(tables):
                 for tbl, page in zip(tables, pages):
                     tbl["page"] = page
-            return tables
+            return drop_header_tables(tables)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -310,8 +368,11 @@ def extract_tables_via_olefile(hwp_path):
 
     # HWP 5.0 스펙: HWPTAG_BEGIN(16) + 오프셋
     TAG_PARA_TEXT = 67    # HWPTAG_PARA_TEXT
+    TAG_CTRL_HEADER = 71  # HWPTAG_CTRL_HEADER (앞 4바이트가 뒤집힌 컨트롤 ID)
     TAG_LIST_HEADER = 72  # HWPTAG_LIST_HEADER (셀마다 1개)
     TAG_TABLE = 77        # HWPTAG_TABLE
+    NOTE_IDS = (b"fn  ", b"en  ")
+    HEADER_IDS = (b"head", b"foot")
 
     def iter_records(data):
         i = 0
@@ -344,27 +405,28 @@ def extract_tables_via_olefile(hwp_path):
     table_index = 0
 
     def decode_para_text(payload):
-        # PARA_TEXT는 UTF-16LE. 인라인 컨트롤 문자(코드 < 32)는
-        # 확장 컨트롤(8워드) 여부에 따라 건너뛴다.
-        EXTENDED = {1, 2, 3, 11, 12, 14, 15, 16, 17, 18, 21, 22, 23}
+        # PARA_TEXT는 UTF-16LE. 코드 < 32는 컨트롤 문자로,
+        # 줄바꿈(10, 13)을 뺀 1~23은 부가정보까지 8워드를 차지한다.
+        WIDE = set(range(1, 24)) - {10, 13}
+        # 탭, 묶음 빈칸, 고정폭 빈칸
+        TEXT = {9: " ", 30: " ", 31: " "}
         chars = []
         i = 0
         n = len(payload) // 2
         while i < n:
             code = struct.unpack_from("<H", payload, i * 2)[0]
-            if code in EXTENDED:
-                i += 8  # 컨트롤 코드 + 부가정보 7워드
-                continue
             if code < 32:
                 if code in (10, 13):
                     chars.append("\n")
-                i += 1
+                else:
+                    chars.append(TEXT.get(code, ""))
+                i += 8 if code in WIDE else 1
                 continue
             chars.append(chr(code))
             i += 1
         return "".join(chars).strip()
 
-    def emit_table(cell_map, merges, row_count, col_count, title):
+    def emit_table(cell_map, merges, row_count, col_count, title, notes):
         # cell_map: (row, col) -> text. 병합 셀은 좌상단만 채워진다.
         nonlocal table_index
         if row_count <= 0 or col_count <= 0 or not cell_map:
@@ -380,6 +442,7 @@ def extract_tables_via_olefile(hwp_path):
             "col_count": col_count,
             "merges": list(merges),
             "title": title,
+            "notes": notes,
         })
 
     section_num = 0
@@ -402,28 +465,59 @@ def extract_tables_via_olefile(hwp_path):
         col_count = 0
         recent = []       # 표 밖 본문 문단 — 제목 후보
         title = None      # 지금 열려 있는 표의 제목
+        notes = []        # 지금 열려 있는 표의 각주
+        cell_notes = []   # 현재 열린 셀의 각주 [번호, 글자]
+        aside = None      # 지금 지나는 각주·머리말 컨트롤의 (ID, 레벨)
 
         def close_cell():
             nonlocal cur_addr
             if cur_addr is not None:
-                cell_map[cur_addr] = "\n".join(cell_texts).strip()
+                text = "\n".join(cell_texts).strip()
+                cell_map[cur_addr] = text
+                notes.extend(format_note(number, text, note)
+                             for number, note in cell_notes)
                 cur_addr = None
             cell_texts.clear()
+            cell_notes.clear()
 
         for tag_id, level, payload in iter_records(data):
+            if in_table and level < table_level:
+                # 표 범위 밖으로 나옴 — 표 확정
+                close_cell()
+                emit_table(cell_map, merges, row_count, col_count, title,
+                           notes)
+                in_table = False
+
+            # 각주·미주·머리말·꼬리말 안의 레코드는 본문과 섞지 않는다
+            if aside and level > aside[1]:
+                if aside[0] in NOTE_IDS and tag_id == TAG_PARA_TEXT \
+                        and cur_addr is not None:
+                    cell_notes[-1][1] += " " + decode_para_text(payload)
+                continue
+            aside = None
+            if tag_id == TAG_CTRL_HEADER:
+                ctrl_id = payload[3::-1]
+                if ctrl_id in NOTE_IDS or ctrl_id in HEADER_IDS:
+                    aside = (ctrl_id, level)
+                    if ctrl_id in NOTE_IDS:
+                        number = struct.unpack_from("<H", payload, 4)[0]
+                        cell_notes.append([number, ""])
+                    continue
+
             if tag_id == TAG_TABLE and (not in_table or level <= table_level):
                 # 새 표 시작 — 표 레코드: 속성 UINT32 + 행 UINT16 + 열 UINT16
                 if len(payload) >= 8:
                     close_cell()
                     if in_table:
                         emit_table(cell_map, merges, row_count, col_count,
-                                   title)
+                                   title, notes)
                     row_count = struct.unpack_from("<H", payload, 4)[0]
                     col_count = struct.unpack_from("<H", payload, 6)[0]
                     in_table = True
                     table_level = level
                     cell_map = {}
                     merges = []
+                    notes = []
                     title = pick_table_title(recent[-4:])
                 continue
 
@@ -458,16 +552,11 @@ def extract_tables_via_olefile(hwp_path):
                     cell_texts.append(decode_para_text(payload))
                 except Exception:
                     pass
-            elif level < table_level:
-                # 표 범위 밖으로 나옴 — 표 확정
-                close_cell()
-                emit_table(cell_map, merges, row_count, col_count, title)
-                in_table = False
 
         # 스트림 끝에서 열린 표 마무리
         if in_table:
             close_cell()
-            emit_table(cell_map, merges, row_count, col_count, title)
+            emit_table(cell_map, merges, row_count, col_count, title, notes)
 
         section_num += 1
 
@@ -480,6 +569,8 @@ def convert_cell_value(text):
 
     "4,991" → 4991, "18.6" → 18.6, "18.6%" → 0.186(+퍼센트 서식).
     단위가 붙은 값("6,666명")이나 복합 텍스트는 그대로 둔다.
+    0으로 시작하는 번호("007")와 엑셀이 정확히 담지 못하는 16자리 이상
+    숫자도 바뀌면 안 되므로 글자로 둔다.
     반환: (값, 숫자서식 또는 None)
     """
     import re
@@ -488,6 +579,8 @@ def convert_cell_value(text):
     m = re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})*(?:\.\d+)?|[+-]?\d+(?:\.\d+)?", t)
     if m:
         num = t.replace(",", "")
+        if re.match(r"[+-]?0\d", num) or sum(ch.isdigit() for ch in num) > 15:
+            return text, None
         return (float(num) if "." in num else int(num)), None
     m = re.fullmatch(r"([+-]?\d{1,3}(?:,\d{3})*(?:\.\d+)?|[+-]?\d+(?:\.\d+)?)%", t)
     if m:
@@ -614,6 +707,11 @@ def tables_to_excel(tables, output_path, progress_cb=None):
                 except Exception:
                     pass
             ws.column_dimensions[col_letter].width = min(max_len + 4, 40)
+
+        # 각주는 한 줄 띄우고 표 아래에 — 열 너비를 정한 뒤라 영향이 없다
+        for i, note in enumerate(tbl.get("notes", [])):
+            cell = ws.cell(row=tbl["row_count"] + 2 + i, column=1, value=note)
+            cell.data_type = "s"  # "="로 시작해도 수식이 되지 않게
 
         if progress_cb:
             progress_cb(i + 1, len(tables))

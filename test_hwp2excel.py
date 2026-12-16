@@ -3,7 +3,9 @@
     python -m unittest
 """
 
+import io
 import os
+import struct
 import tempfile
 import threading
 import time
@@ -11,6 +13,7 @@ import unittest
 import zipfile
 from unittest import mock
 
+import olefile
 import openpyxl
 
 import hwp2excel
@@ -18,6 +21,7 @@ from hwp2excel import (
     App,
     convert_cell_value,
     extract_tables_via_hwpx,
+    extract_tables_via_olefile,
     filter_tables_by_page,
     make_merge,
     make_sheet_name,
@@ -38,13 +42,35 @@ def cell_xml(row, col, row_span, col_span, text):
     )
 
 
-def make_hwpx(section_xml):
-    """섹션 XML 한 개를 담은 HWPX 파일을 만들고 경로를 돌려준다."""
+def make_hwpx(*section_xmls):
+    """섹션 XML들을 담은 HWPX 파일을 만들고 경로를 돌려준다."""
     fd, path = tempfile.mkstemp(suffix=".hwpx")
     os.close(fd)
     with zipfile.ZipFile(path, "w") as zf:
-        zf.writestr("Contents/section0.xml", section_xml)
+        for i, section_xml in enumerate(section_xmls):
+            zf.writestr(f"Contents/section{i}.xml", section_xml)
     return path
+
+
+def one_cell_table(inner):
+    """<hp:run> 안쪽 XML을 그대로 담은 1×1 표."""
+    return (
+        '<hp:tbl rowCnt="1" colCnt="1"><hp:tr><hp:tc><hp:subList><hp:p><hp:run>'
+        f'{inner}</hp:run></hp:p></hp:subList></hp:tc></hp:tr></hp:tbl>'
+    )
+
+
+def section(*runs):
+    """문단마다 <hp:run> 하나씩 담은 섹션."""
+    body = "".join(f"<hp:p><hp:run>{run}</hp:run></hp:p>" for run in runs)
+    return f"<hp:sec {NS}>{body}</hp:sec>"
+
+
+def footnote_xml(number, text):
+    return (
+        f'<hp:ctrl><hp:footNote number="{number}"><hp:subList><hp:p><hp:run>'
+        f'<hp:t>{text}</hp:t></hp:run></hp:p></hp:subList></hp:footNote></hp:ctrl>'
+    )
 
 
 # 제목 문단 + 자료출처 문단 + 표. 표는 실제 HWPX처럼 문단 안에 들어간다.
@@ -110,6 +136,203 @@ class ExtractHwpxTest(unittest.TestCase):
             zf.writestr("mimetype", "application/hwp+zip")
         with self.assertRaises(ValueError):
             extract_tables_via_hwpx(path)
+
+
+class HwpxTextTest(unittest.TestCase):
+    def extract(self, *sections, **kwargs):
+        path = make_hwpx(*sections)
+        self.addCleanup(os.remove, path)
+        return extract_tables_via_hwpx(path, **kwargs)
+
+    def cell(self, inner):
+        (tbl,) = self.extract(section(one_cell_table(inner)))
+        return tbl["rows"][0][0]
+
+    def test_text_after_inline_elements_is_kept(self):
+        for inner, expected in [
+            ("첫줄<hp:lineBreak/>둘째줄", "첫줄\n둘째줄"),
+            ('앞<hp:tab width="4000"/>뒤', "앞 뒤"),
+            ("23,157<hp:fwSpace/>*", "23,157 *"),
+            ("가<hp:nbSpace/>나", "가 나"),
+            ('<hp:markpenBegin color="#FFFF00"/>강조<hp:markpenEnd/>나머지',
+             "강조나머지"),
+        ]:
+            with self.subTest(inner=inner):
+                self.assertEqual(self.cell(f"<hp:t>{inner}</hp:t>"), expected)
+
+    def test_title_after_a_tab_is_kept(self):
+        (tbl,) = self.extract(section(
+            "<hp:t>1-1-3.<hp:tab/>자원 현황</hp:t>",
+            one_cell_table("<hp:t>가</hp:t>")))
+        self.assertEqual(tbl["title"], "1-1-3. 자원 현황")
+
+    def test_footnote_is_separated_from_the_cell(self):
+        (tbl,) = self.extract(section(one_cell_table(
+            "<hp:t>전사순직</hp:t>" + footnote_xml(3, " 1인 "))))
+        self.assertEqual(tbl["rows"][0][0], "전사순직")
+        self.assertEqual(tbl["notes"], ["3) 전사순직: 1인"])
+
+    def test_footnote_paragraphs_are_joined_with_a_space(self):
+        note = footnote_xml(1, "첫 문단").replace(
+            "</hp:p>", "</hp:p><hp:p><hp:run><hp:t>둘째 문단</hp:t></hp:run></hp:p>")
+        (tbl,) = self.extract(section(one_cell_table("<hp:t>가</hp:t>" + note)))
+        self.assertEqual(tbl["notes"], ["1) 가: 첫 문단 둘째 문단"])
+
+    def test_footnote_is_not_part_of_the_title(self):
+        (tbl,) = self.extract(section(
+            "<hp:t>1-1. 현황</hp:t>" + footnote_xml(1, "설명"),
+            one_cell_table("<hp:t>가</hp:t>")))
+        self.assertEqual(tbl["title"], "1-1. 현황")
+        self.assertEqual(tbl["notes"], [])
+
+    def test_sections_are_read_in_numeric_order(self):
+        tables = self.extract(*[
+            section(one_cell_table(f"<hp:t>구역{i}</hp:t>")) for i in range(12)])
+        self.assertEqual([t["rows"][0][0] for t in tables],
+                         [f"구역{i}" for i in range(12)])
+
+
+class HeaderTableTest(unittest.TestCase):
+    """머리말·꼬리말 속 표는 장식이라 시트로 만들지 않는다."""
+
+    def setUp(self):
+        header = ("<hp:ctrl><hp:header><hp:subList><hp:p><hp:run>"
+                  + one_cell_table("<hp:t>장식</hp:t>")
+                  + "</hp:run></hp:p></hp:subList></hp:header></hp:ctrl>")
+        self.path = make_hwpx(section(
+            one_cell_table("<hp:t>첫째</hp:t>"),
+            header + "<hp:t>1-1. 현황</hp:t>",
+            one_cell_table("<hp:t>둘째</hp:t>")))
+        self.addCleanup(os.remove, self.path)
+
+    def test_excluded_and_numbering_stays_continuous(self):
+        tables = extract_tables_via_hwpx(self.path)
+        self.assertEqual([(t["index"], t["rows"][0][0]) for t in tables],
+                         [(1, "첫째"), (2, "둘째")])
+
+    def test_paragraph_holding_the_header_still_gives_the_title(self):
+        self.assertEqual(extract_tables_via_hwpx(self.path)[1]["title"],
+                         "1-1. 현황")
+
+    def test_pages_are_paired_before_header_tables_are_dropped(self):
+        # 한글은 머리말 표도 컨트롤로 세므로 쪽 번호는 세 개가 나온다
+        tables = self.extract_via_fake_hwp(pages=[1, 2, 3])
+        self.assertEqual([(t["rows"][0][0], t["page"]) for t in tables],
+                         [("첫째", 1), ("둘째", 3)])
+
+    def extract_via_fake_hwp(self, pages):
+        source = self.path
+
+        class Ctrl:
+            CtrlID = "tbl"
+
+            def __init__(self, rest):
+                self.page = rest[0]
+                self.Next = Ctrl(rest[1:]) if rest[1:] else None
+
+            def GetAnchorPos(self, _):
+                return self.page
+
+        class Hwp:
+            HeadCtrl = Ctrl(pages)
+
+            def RegisterModule(self, *args):
+                pass
+
+            def Open(self, *args):
+                return True
+
+            def SetPosBySet(self, page):
+                self.page = page
+
+            def KeyIndicator(self):
+                return (True, 1, 1, self.page, 1, 1, 1, 0, "")
+
+            def SaveAs(self, path, *args):
+                with open(source, "rb") as src, open(path, "wb") as dst:
+                    dst.write(src.read())
+                return True
+
+            def Quit(self):
+                pass
+
+        with mock.patch("win32com.client.Dispatch", return_value=Hwp()):
+            return hwp2excel.extract_tables_via_com("x.hwp")
+
+
+def record(tag, level, payload=b""):
+    return struct.pack("<I", tag | level << 10 | len(payload) << 20) + payload
+
+
+def para_text(level, *parts):
+    """문자열은 글자로, 정수는 8워드짜리 컨트롤 문자로 넣는다."""
+    payload = b"".join(
+        part.encode("utf-16-le") if isinstance(part, str)
+        else struct.pack("<8H", part, 4000, 0, 0x0100, 0, 0, 0, part)
+        for part in parts)
+    return record(67, level, payload)
+
+
+def ctrl_header(level, ctrl_id, number=0):
+    return record(71, level, ctrl_id.encode()[::-1] + struct.pack("<I", number))
+
+
+def ole_table(level, *cell_records):
+    """셀 하나짜리 표의 레코드. cell_records는 셀 안 문단들."""
+    return (
+        ctrl_header(level, "tbl ")
+        + record(77, level + 1, struct.pack("<IHH", 0, 1, 1))
+        + record(72, level + 1, struct.pack("<IIHHHH", 1, 0, 0, 0, 1, 1))
+        + b"".join(cell_records)
+    )
+
+
+class ExtractOleTest(unittest.TestCase):
+    def extract(self, data):
+        ole = mock.Mock()
+        ole.exists.side_effect = lambda name: name == "BodyText/Section0"
+        ole.openstream.side_effect = lambda name: io.BytesIO(data)
+        with mock.patch.object(olefile, "isOleFile", return_value=True), \
+                mock.patch.object(olefile, "OleFileIO", return_value=ole):
+            return extract_tables_via_olefile("x.hwp")
+
+    def test_tab_becomes_a_space(self):
+        (tbl,) = self.extract(ole_table(1, para_text(3, "앞", 9, "뒤")))
+        self.assertEqual(tbl["rows"], [["앞 뒤"]])
+
+    def test_special_spaces_are_kept(self):
+        (tbl,) = self.extract(
+            ole_table(1, para_text(3, "가\x1e나\x1f다")))
+        self.assertEqual(tbl["rows"], [["가 나 다"]])
+
+    def test_footnote_is_separated_from_the_cell(self):
+        (tbl,) = self.extract(ole_table(
+            1,
+            para_text(3, "전사순직", 17),
+            ctrl_header(3, "fn  ", 3),
+            record(72, 4),
+            para_text(5, " 1인"),
+            record(66, 2),
+            para_text(3, "(명)")))
+        self.assertEqual(tbl["rows"], [["전사순직\n(명)"]])
+        self.assertEqual(tbl["notes"], ["3) 전사순직 (명): 1인"])
+
+    def test_footnote_after_the_table_does_not_belong_to_the_last_cell(self):
+        # 표와 같은 문단에 이어지는 각주 — 표 컨트롤과 같은 레벨이다
+        (tbl,) = self.extract(
+            ole_table(1, para_text(3, "가"))
+            + ctrl_header(1, "fn  ", 1) + record(72, 2) + para_text(3, "본문 각주"))
+        self.assertEqual(tbl["rows"], [["가"]])
+        self.assertEqual(tbl["notes"], [])
+
+    def test_header_tables_are_excluded(self):
+        tables = self.extract(
+            ctrl_header(1, "head") + record(72, 2)
+            + ole_table(3, para_text(5, "장식"))
+            + record(66, 0) + para_text(1, "1-1. 현황")
+            + record(66, 0) + ole_table(1, para_text(3, "본문")))
+        self.assertEqual([(t["index"], t["rows"], t["title"]) for t in tables],
+                         [(1, [["본문"]], "1-1. 현황")])
 
 
 class TablesToExcelTest(unittest.TestCase):
@@ -192,6 +415,25 @@ class TablesToExcelTest(unittest.TestCase):
         self.assertEqual(ws["A1"].value, "=1+1")
         self.assertEqual(ws["A1"].data_type, "s")
         self.assertEqual(ws["B1"].data_type, "s")
+
+    def test_notes_are_written_below_the_table(self):
+        note = "1) 가: " + "긴 설명 " * 20
+        tables = [{
+            "index": 1, "row_count": 2, "col_count": 2,
+            "rows": [["가", "나"], ["1", "2"]], "merges": [],
+            "notes": [note, "2) 나: 설명"],
+        }]
+        ws = self.sheet(tables)
+        self.assertEqual([ws.cell(r, 1).value for r in range(1, 6)],
+                         ["가", 1, None, note, "2) 나: 설명"])
+        self.assertLess(ws.column_dimensions["A"].width, 10)
+
+    def test_note_starting_with_equals_is_not_a_formula(self):
+        tables = [{
+            "index": 1, "row_count": 1, "col_count": 1,
+            "rows": [["가"]], "merges": [], "notes": ["=1+1) 가: 설명"],
+        }]
+        self.assertEqual(self.sheet(tables)["A3"].data_type, "s")
 
     def test_wide_header_does_not_stretch_its_column(self):
         long_text = "아" * 60
@@ -426,6 +668,21 @@ class ConvertCellValueTest(unittest.TestCase):
 
     def test_text_with_unit_stays_text(self):
         self.assertEqual(convert_cell_value("6,666명"), ("6,666명", None))
+
+    def test_leading_zeros_stay_text(self):
+        for text in ["007", "02", "01012345678"]:
+            self.assertEqual(convert_cell_value(text), (text, None))
+
+    def test_zero_and_decimals_are_still_numbers(self):
+        self.assertEqual(convert_cell_value("0"), (0, None))
+        self.assertEqual(convert_cell_value("0.5"), (0.5, None))
+
+    def test_numbers_beyond_excel_precision_stay_text(self):
+        # 엑셀은 15자리까지만 정확하다
+        self.assertEqual(convert_cell_value("123456789012345"),
+                         (123456789012345, None))
+        self.assertEqual(convert_cell_value("1234567890123456"),
+                         ("1234567890123456", None))
 
 
 if __name__ == "__main__":
